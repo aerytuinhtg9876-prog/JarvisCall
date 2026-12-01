@@ -1,0 +1,570 @@
+JARVIS CALL - poora source code (plain text). Yeh APK/program nahi hai, sirf code hai.
+Har file ka path '=== FILE: ...' line me likha hai.
+
+==================================================
+=== FILE: .github/workflows/build-apk.yml
+==================================================
+name: Build Debug APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Build
+        run: gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: JarvisCall-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+
+==================================================
+=== FILE: .gitignore
+==================================================
+*.iml
+.gradle/
+local.properties
+.idea/
+build/
+*.apk
+*.aab
+*.jks
+*.keystore
+
+==================================================
+=== FILE: README.md
+==================================================
+# Jarvis Call (Android, Kotlin + Compose)
+
+Doosre phone se ghar wale Jarvis ke saath voice call. Abhi sirf source — APK nahi banaya.
+
+## APK banane ke 2 tareeke (minSdk 24, targetSdk 34)
+**A) Android Studio (PC):** zip extract karo -> File > Open -> folder chuno -> Gradle sync ->
+Build > Build APK(s). APK milega: `app/build/outputs/apk/debug/app-debug.apk`.
+
+**B) PC ke bina (GitHub):** folder ko ek GitHub repo me upload karo -> Actions tab ->
+"Build Debug APK" -> Run workflow -> ~5 min baad artifact `JarvisCall-debug-apk` download karo.
+(workflow: `.github/workflows/build-apk.yml`)
+
+Phone me install: APK kholo, "Unknown sources" allow karo. Debug APK test ke liye hai;
+Play Store ke liye baad me signed release build banana hoga.
+
+## Structure
+```
+app/src/main/java/com/jarvis/call/
+├── MainActivity.kt
+├── bridge/                    <- Jarvis linking yahin hoti hai
+│   ├── CallBridge.kt          interface (UI sirf ise use karta hai)
+│   ├── CallBridgeManager.kt   outgoing call, call-back/answer, audio orchestration
+│   ├── CallState.kt           Idle/Calling/Incoming/Connected/Disconnected + BridgeConfig
+│   ├── BridgeProtocol.kt      JSON signaling + audio format (Jarvis side ko yahi match karna hai)
+│   ├── SignalingClient.kt     WebSocket transport (OkHttp)
+│   └── AudioChannel.kt        mic capture + playback (PCM16, 16 kHz, mono)
+├── data/SettingsRepository.kt endpoint / Room ID / PIN persist
+└── ui/                        CallScreen, CallViewModel, Theme
+```
+
+## Jarvis se link karne ke liye
+1. Jarvis app me same **Room ID + PIN** set karo.
+2. Jarvis side par ek bridge/signaling server (WebSocket) chalao jo `BridgeProtocol.kt` ka
+   format bole: `join` / `call` / `answer` / `hangup` (JSON text) aur audio binary frames
+   (PCM16 LE, mono, 16 kHz, 640 bytes = 20 ms).
+3. Is app me **Bridge endpoint** daalo (`wss://...`) -> Save -> Call.
+4. Call-back ke liye: "Jarvis ke call-back ka wait karo" dabao; Jarvis `incoming` bheje
+   to Answer button aayega.
+
+## Notes
+- Koi API key / secret hardcoded nahi. Sab kuch user input se aata hai.
+- Release build me sirf `wss://` chalega; `ws://` (LAN testing) sirf debug build me allowed.
+- WebRTC chahiye ho to sirf `SignalingClient` + `AudioChannel` ki implementation badlo,
+  `CallBridge` interface aur UI same rahenge.
+- Background me call chalane ke liye aage Foreground Service add karna hoga (hook: `CallBridgeManager`).
+- Purane Jarvis app ka Roast/Bro Mode, Girlfriend Mode, edge lighting yahan touch nahi hua — ye alag project hai.
+
+==================================================
+=== FILE: app/build.gradle.kts
+==================================================
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.jarvis.call"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.jarvis.call"
+        minSdk = 24
+        targetSdk = 34
+        versionCode = 1
+        versionName = "0.1.0"
+    }
+
+    buildTypes {
+        debug {
+            // ws:// (LAN / testing) allowed only in debug builds
+            manifestPlaceholders["usesCleartext"] = "true"
+        }
+        release {
+            manifestPlaceholders["usesCleartext"] = "false"
+            isMinifyEnabled = false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+
+    buildFeatures { compose = true }
+    composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
+}
+
+dependencies {
+    val composeBom = platform("androidx.compose:compose-bom:2024.09.00")
+    implementation(composeBom)
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
+    implementation("androidx.activity:activity-compose:1.9.2")
+    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.6")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.6")
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+}
+
+==================================================
+=== FILE: app/src/main/AndroidManifest.xml
+==================================================
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+
+    <application
+        android:allowBackup="false"
+        android:label="@string/app_name"
+        android:theme="@style/Theme.JarvisCall"
+        android:usesCleartextTraffic="${usesCleartext}">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
+
+==================================================
+=== FILE: app/src/main/java/com/jarvis/call/MainActivity.kt
+==================================================
+package com.jarvis.call
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.material3.Surface
+import androidx.compose.ui.Modifier
+import com.jarvis.call.ui.CallScreen
+import com.jarvis.call.ui.JarvisCallTheme
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            JarvisCallTheme {
+                Surface(Modifier.fillMaxSize().statusBarsPadding()) { CallScreen() }
+            }
+        }
+    }
+}
+
+==================================================
+=== FILE: app/src/main/java/com/jarvis/call/bridge/AudioChannel.kt
+==================================================
+package com.jarvis.call.bridge
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
+import com.jarvis.call.bridge.BridgeProtocol.FRAME_BYTES
+import com.jarvis.call.bridge.BridgeProtocol.SAMPLE_RATE
+
+/** Two-way audio: mic -> onMicFrame, play(frame) -> speaker/earpiece. */
+interface AudioChannel {
+    fun start(onMicFrame: (ByteArray) -> Unit)
+    fun play(frame: ByteArray)
+    fun setMuted(muted: Boolean)
+    fun setSpeaker(on: Boolean)
+    fun stop()
+}
+
+class PcmAudioChannel(context: Context) : AudioChannel {
+
+    private val audioManager =
+        context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+    @Volatile private var running = false
+    @Volatile private var muted = false
+    private var record: AudioRecord? = null
+    private var track: AudioTrack? = null
+    private var micThread: Thread? = null
+
+    @SuppressLint("MissingPermission") // RECORD_AUDIO UI layer me request hota hai
+    override fun start(onMicFrame: (ByteArray) -> Unit) {
+        if (running) return
+        running = true
+        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+
+        val minRec = AudioRecord.getMinBufferSize(
+            SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+        )
+        val rec = AudioRecord(
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            maxOf(minRec, FRAME_BYTES * 4)
+        )
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            rec.release(); running = false
+            audioManager.mode = AudioManager.MODE_NORMAL
+            throw IllegalStateException("Mic start nahi hua (permission check karo)")
+        }
+        rec.startRecording()
+        record = rec
+
+        val minPlay = AudioTrack.getMinBufferSize(
+            SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT
+        )
+        track = AudioTrack.Builder()
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            .setAudioFormat(
+                AudioFormat.Builder()
+                    .setSampleRate(SAMPLE_RATE)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .build()
+            )
+            .setBufferSizeInBytes(maxOf(minPlay, FRAME_BYTES * 8))
+            .setTransferMode(AudioTrack.MODE_STREAM)
+            .build()
+            .also { it.play() }
+
+        micThread = Thread({
+            val buffer = ByteArray(FRAME_BYTES)
+            while (running) {
+                val read = record?.read(buffer, 0, buffer.size) ?: break
+                if (read > 0 && !muted) onMicFrame(buffer.copyOf(read))
+            }
+        }, "jarvis-mic").also { it.start() }
+    }
+
+    override fun play(frame: ByteArray) {
+        if (running) track?.write(frame, 0, frame.size)
+    }
+
+    override fun setMuted(muted: Boolean) { this.muted = muted }
+
+    @Suppress("DEPRECATION")
+    override fun setSpeaker(on: Boolean) { audioManager.isSpeakerphoneOn = on }
+
+    @Suppress("DEPRECATION")
+    override fun stop() {
+        if (!running) return
+        running = false
+        micThread?.join(300)
+        runCatching { record?.stop() }
+        record?.release(); record = null
+        runCatching { track?.stop() }
+        track?.release(); track = null
+        audioManager.isSpeakerphoneOn = false
+        audioManager.mode = AudioManager.MODE_NORMAL
+    }
+}
+
+==================================================
+=== FILE: app/src/main/java/com/jarvis/call/bridge/BridgeProtocol.kt
+==================================================
+package com.jarvis.call.bridge
+
+import org.json.JSONObject
+
+/**
+ * Signaling wire format (JSON text frames). Audio = binary frames.
+ * Jarvis side ko yahi format implement karna hai.
+ *
+ * Client -> server:
+ *   {"type":"join","room":"<id>","pin":"<pin>","role":"caller|listener","name":"..."}
+ *   {"type":"call"}      {"type":"answer"}      {"type":"hangup"}
+ * Server -> client:
+ *   {"type":"ringing"}   {"type":"answer"}      {"type":"incoming"}
+ *   {"type":"hangup"}    {"type":"error","message":"..."}
+ *
+ * Audio: raw PCM16 little-endian, mono, 16 kHz, 20 ms (640 bytes) per frame.
+ */
+object BridgeProtocol {
+    const val SAMPLE_RATE = 16_000
+    const val FRAME_BYTES = 640
+
+    sealed interface Signal {
+        data object Ringing : Signal
+        data object Answer : Signal
+        data object Incoming : Signal
+        data object Hangup : Signal
+        data class Error(val message: String) : Signal
+        data class Unknown(val raw: String) : Signal
+    }
+
+    fun join(config: BridgeConfig, role: String): String = JSONObject()
+        .put("type", "join")
+        .put("room", config.roomId)
+        .put("pin", config.pin)
+        .put("role", role)
+        .put("name", config.displayName)
+        .toString()
+
+    fun control(type: String): String = JSONObject().put("type", type).toString()
+
+    fun parse(text: String): Signal = try {
+        val json = JSONObject(text)
+        when (json.optString("type")) {
+            "ringing" -> Signal.Ringing
+            "answer" -> Signal.Answer
+            "incoming" -> Signal.Incoming
+            "hangup" -> Signal.Hangup
+            "error" -> Signal.Error(json.optString("message", "Unknown error"))
+            else -> Signal.Unknown(text)
+        }
+    } catch (e: Exception) {
+        Signal.Unknown(text)
+    }
+}
+
+==================================================
+=== FILE: app/src/main/java/com/jarvis/call/bridge/CallBridge.kt
+==================================================
+package com.jarvis.call.bridge
+
+import kotlinx.coroutines.flow.StateFlow
+
+/**
+ * UI (aur future Jarvis-side linking) sirf is interface se baat karta hai.
+ * Transport badalna ho (WebSocket -> WebRTC) to sirf implementation badlegi.
+ */
+interface CallBridge {
+    val state: StateFlow<CallState>
+    val isMuted: StateFlow<Boolean>
+    val isSpeakerOn: StateFlow<Boolean>
+
+    fun configure(config: BridgeConfig)
+
+    /** Outgoing call: Jarvis ko ring karo. */
+    fun startCall()
+
+    /** Room me wait karo taaki Jarvis call-back kar sake (state -> Incoming). */
+    fun startListening()
+
+    /** Jarvis ke call-back ko answer karo. */
+    fun answerIncoming()
+
+    fun endCall()
+    fun setMuted(muted: Boolean)
+    fun setSpeaker(on: Boolean)
+    fun release()
+}
+
+==================================================
+=== FILE: app/src/main/java/com/jarvis/call/bridge/CallBridgeManager.kt
+==================================================
+package com.jarvis.call.bridge
+
+import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+/**
+ * Pura call lifecycle yahan hai: outgoing call, Jarvis call-back/answer,
+ * aur two-way audio. UI ko is class ke andar ki cheezein nahi pata.
+ */
+class CallBridgeManager(
+    private val signaling: SignalingClient,
+    private val audio: AudioChannel
+) : CallBridge {
+
+    constructor(context: Context) : this(WebSocketSignalingClient(), PcmAudioChannel(context))
+
+    private val _state = MutableStateFlow<CallState>(CallState.Idle)
+    private val _muted = MutableStateFlow(false)
+    private val _speaker = MutableStateFlow(false)
+    override val state: StateFlow<CallState> = _state.asStateFlow()
+    override val isMuted: StateFlow<Boolean> = _muted.asStateFlow()
+    override val isSpeakerOn: StateFlow<Boolean> = _speaker.asStateFlow()
+
+    private var config: BridgeConfig? = null
+    @Volatile private var session = 0   // purane socket ke late callbacks ignore karne ke liye
+
+    override fun configure(config: BridgeConfig) { this.config = config }
+
+    override fun startCall() = connect(role = "caller", sendCall = true, next = CallState.Calling)
+
+    override fun startListening() = connect(role = "listener", sendCall = false, next = CallState.Idle)
+
+    private fun connect(role: String, sendCall: Boolean, next: CallState) {
+        val cfg = config ?: return fail("Pehle settings save karo")
+        cfg.validationError()?.let { return fail(it) }
+
+        teardown()
+        val id = session
+        _state.value = next
+        signaling.connect(cfg.endpoint, object : SignalingClient.Listener {
+            override fun onOpen() {
+                if (id != session) return
+                signaling.sendText(BridgeProtocol.join(cfg, role))
+                if (sendCall) signaling.sendText(BridgeProtocol.control("call"))
+            }
+
+            override fun onSignal(signal: BridgeProtocol.Signal) {
+                if (id == session) handleSignal(signal)
+            }
+
+            override fun onAudioFrame(frame: ByteArray) {
+                if (id == session) audio.play(frame)
+            }
+
+            override fun onClosed(reason: String) {
+                if (id != session) return
+                teardown()
+                _state.value = CallState.Disconnected(reason)
+            }
+        })
+    }
+
+    private fun handleSignal(signal: BridgeProtocol.Signal) {
+        when (signal) {
+            BridgeProtocol.Signal.Ringing -> _state.value = CallState.Calling
+            BridgeProtocol.Signal.Answer -> goConnected()
+            BridgeProtocol.Signal.Incoming -> _state.value = CallState.Incoming
+            BridgeProtocol.Signal.Hangup -> {
+                teardown()
+                _state.value = CallState.Disconnected("Jarvis ne call end kar di")
+            }
+            is BridgeProtocol.Signal.Error -> fail(signal.message)
+            is BridgeProtocol.Signal.Unknown -> Unit
+        }
+    }
+
+    override fun answerIncoming() {
+        if (_state.value != CallState.Incoming) return
+        signaling.sendText(BridgeProtocol.control("answer"))
+        goConnected()
+    }
+
+    private fun goConnected() {
+        audio.setMuted(_muted.value)
+        try {
+            audio.start { frame -> signaling.sendAudio(frame) }
+        } catch (e: Exception) {
+            return fail(e.message ?: "Audio start nahi hua")
+        }
+        audio.setSpeaker(_speaker.value)
+        _state.value = CallState.Connected
+    }
+
+    override fun endCall() {
+        signaling.sendText(BridgeProtocol.control("hangup"))
+        teardown()
+        _state.value = CallState.Disconnected("Call khatam")
+    }
+
+    override fun setMuted(muted: Boolean) {
+        _muted.value = muted
+        audio.setMuted(muted)
+    }
+
+    override fun setSpeaker(on: Boolean) {
+        _speaker.value = on
+        audio.setSpeaker(on)
+    }
+
+    override fun release() {
+        teardown()
+        _state.value = CallState.Idle
+    }
+
+    private fun fail(reason: String) {
+        teardown()
+        _state.value = CallState.Disconnected(reason)
+    }
+
+    private fun teardown() {
+        session++
+        audio.stop()
+        signaling.close()
+    }
+}
+
+==================================================
+=== FILE: app/src/main/java/com/jarvis/call/bridge/CallState.kt
+==================================================
+package com.jarvis.call.bridge
+
+/** Call screen states. Incoming = Jarvis ne call-back kiya, user ke answer ka wait. */
+sealed interface CallState {
+    data object Idle : CallState
+    data object Calling : CallState
+    data object Incoming : CallState
+    data object Connected : CallState
+    data class Disconnected(val reason: String) : CallState
+}
+
+/** Runtime config. PIN/Room ID user se aata hai — kuch bhi hardcoded nahi. */
+data class BridgeConfig(
+    val endpoint: String,   // e.g. wss://jarvis.example.com/bridge
+    val roomId: String,
+    val pin: String,
+    val displayName: String = "Jarvis Call"
+) {
+    fun validationError(): String? = when {
+        endpoint.isBlank() -> "Bridge endpoint daalo"
+        !(endpoint.startsWith("ws://") || endpoint.startsWith("wss://")) ->
+            "Endpoint ws:// ya wss:// se shuru hona chahiye"
+        roomId.isBlank() -> "Room ID daalo"
+        pin.isBlank() -> "Pairing PIN daalo"
+        else -> null
+    }
+}
+
+==================================================
+=
